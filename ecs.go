@@ -43,8 +43,6 @@ func setupEdns0Opt(r *dns.Msg) *dns.OPT {
 // ServeDNS implements the plugin.Handler interface. This method gets called when example is used
 // in a Server.
 func (e *Ecs) ServeDNS(ctx context.Context, w dns.ResponseWriter, r *dns.Msg) (int, error) {
-	o := setupEdns0Opt(r)
-
 	var srcOrig net.IP
 	ip := w.RemoteAddr()
 	if i, ok := ip.(*net.UDPAddr); ok {
@@ -68,6 +66,11 @@ func (e *Ecs) ServeDNS(ctx context.Context, w dns.ResponseWriter, r *dns.Msg) (i
 		return plugin.NextOrFailure(e.Name(), e.Next, ctx, w, r)
 	}
 
+	// Do not modify the query of the client: it is needed to generate its response.
+	ew := newEcsWriter(w, r)
+	r = r.Copy()
+	o := setupEdns0Opt(r)
+
 	var ecs *dns.EDNS0_SUBNET
 	for _, s := range o.Option {
 		if ecs, ok = s.(*dns.EDNS0_SUBNET); ok {
@@ -86,7 +89,72 @@ func (e *Ecs) ServeDNS(ctx context.Context, w dns.ResponseWriter, r *dns.Msg) (i
 	ecs.Family = entry.family
 	ecs.SourceScope = 0
 
-	return plugin.NextOrFailure(e.Name(), e.Next, ctx, w, r)
+	return plugin.NextOrFailure(e.Name(), e.Next, ctx, ew, r)
+}
+
+// ecsWriter makes the EDNS data of responses match the original query.
+//
+// See RFC 7871 section 7.2: the ECS option must only be present if the client
+// sent one, and FAMILY, SOURCE PREFIX-LENGTH and ADDRESS must be the same.
+type ecsWriter struct {
+	dns.ResponseWriter
+	edns bool              // whether the client sent an OPT record.
+	ecs  *dns.EDNS0_SUBNET // option sent by the client, nil if there was none.
+}
+
+func newEcsWriter(w dns.ResponseWriter, r *dns.Msg) *ecsWriter {
+	ew := &ecsWriter{ResponseWriter: w}
+	if o := r.IsEdns0(); o != nil {
+		ew.edns = true
+		for _, s := range o.Option {
+			if ecs, ok := s.(*dns.EDNS0_SUBNET); ok {
+				c := *ecs
+				ew.ecs = &c
+				break
+			}
+		}
+	}
+	return ew
+}
+
+// WriteMsg implements the dns.ResponseWriter interface.
+func (w *ecsWriter) WriteMsg(res *dns.Msg) error {
+	res = res.Copy()
+
+	if !w.edns {
+		extra := make([]dns.RR, 0, len(res.Extra))
+		for _, rr := range res.Extra {
+			if rr.Header().Rrtype != dns.TypeOPT {
+				extra = append(extra, rr)
+			}
+		}
+		res.Extra = extra
+		return w.ResponseWriter.WriteMsg(res)
+	}
+
+	o := res.IsEdns0()
+	if o == nil {
+		if w.ecs == nil {
+			return w.ResponseWriter.WriteMsg(res)
+		}
+		o = setupEdns0Opt(res)
+	}
+	options := make([]dns.EDNS0, 0, len(o.Option)+1)
+	for _, s := range o.Option {
+		if _, ok := s.(*dns.EDNS0_SUBNET); !ok {
+			options = append(options, s)
+		}
+	}
+	if w.ecs != nil {
+		// The answer was selected using the source address of the client, not
+		// its ECS option: it must not be reused for other subnets.
+		ecs := *w.ecs
+		ecs.SourceScope = ecs.SourceNetmask
+		options = append(options, &ecs)
+	}
+	o.Option = options
+
+	return w.ResponseWriter.WriteMsg(res)
 }
 
 // Name implements the Handler interface.
